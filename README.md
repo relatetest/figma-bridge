@@ -59,16 +59,30 @@ Steps for an AI agent asked to install this. Run them yourself; the person only 
 
 ## Как пользоваться
 
-1. Открой файл в Figma и запусти плагин: Plugins → Development → relate→←figma.
+1. Открой файл в Figma и запусти плагин: Plugins → Development → relate→←figma → «Открыть панель» или «Работать в фоне (без окна)» (повтор в другом файле: `Ctrl+Alt+P` / `Cmd+Opt+P`).
 2. Пиши агенту как обычно:
    - «Поменяй заголовок на выделенном фрейме на «Swap faster» и выгрузи его в PNG».
    - «Через мост: собери из выделенных экранов борд 3 на 2 с подписями».
    - «Посмотри страницу Components и скажи, каких состояний не хватает у кнопки».
-3. Сервер агент запускает сам. В окне плагина видно, что он делает: стрелка летит к фрейму, который сейчас меняется, внизу журнал команд.
+3. Сервер агент поднимает сам (`fig.js` и `mcp.mjs` запускают `server.js` в фоне автоматически). В окне плагина видно, что он делает: стрелка летит к фрейму, который сейчас меняется, внизу журнал команд. Если окно не нужно, сверни его в фон кнопкой в шапке или запусти сразу в фоновом режиме: сеть работает прямо в `code.js` и не засыпает в фоновых вкладках.
+4. Если открыто сразу несколько файлов с плагином, каждый получает свой `instanceId` и `fileKey`: агент выбирает нужный файл по имени, ключу или ссылке Figma (`--target` / параметр `target`).
 
 Каждая команда агента — отдельный шаг отмены (Cmd+Z или Ctrl+Z). Команда, которая упала с ошибкой, не откатывается, поэтому перед крупными правками агент сохраняет версию в истории файла.
 
 Сервер можно запустить и самому: двойной щелчок по `Start Bridge.command` (Mac) или `Start Bridge.bat` (Windows) в папке моста.
+
+### Подключение как MCP-сервер (опционально)
+
+Все агенты на одном компьютере (Claude Code, Codex, Cursor, Antigravity, OpenCode) могут работать через один локальный stdio MCP-сервер `mcp.mjs` без логина в Figma внутри самих агентов:
+
+```json
+{
+  "command": "node",
+  "args": ["~/.relate/figma-bridge/mcp.mjs"]
+}
+```
+
+Доступны 11 инструментов: `figma_status`, `figma_eval`, `figma_run_script`, `figma_tree`, `figma_find`, `figma_screenshot` (возвращает PNG прямо в ответ), `figma_page`, `figma_inspect` (узел, `variables`, `styles`), `figma_ui` (`show`/`hide`/`compact`/`full`), `figma_checkpoint` и `figma_rest`. Если задать переменную окружения `FIGMA_ACCESS_TOKEN` (или `FIGMA_PAT`), `figma_rest` сможет читать файлы через официальный Figma REST API даже без открытого плагина.
 
 ## Скиллы
 
@@ -79,16 +93,16 @@ Steps for an AI agent asked to install this. Run them yourself; the person only 
 
 | Скилл | Что делает | Запуск | Статус | Владелец |
 |---|---|---|---|---|
-| [`relate-figma-bridge`](skills/relate-figma-bridge/SKILL.md) | Drives the person's open Figma file live through the studio's local relate→←figma plugin and bridge (fig.js): read, create and edit frames, components, variables, text and images, export PNG, SVG, PDF. | сам и по имени | пробный | @Piwqust |
+| [`relate-figma-bridge`](skills/relate-figma-bridge/SKILL.md) | Drives the person's open Figma files live through the local relate→←figma plugin, CLI (fig.js) and optional stdio MCP server (mcp.mjs): read, create and edit frames, components, variables, styles, text and images; export PNG, SVG, PDF; target specific open files; run in background mode without UI throttling. | сам и по имени | пробный | @Piwqust |
 <!-- catalog:end -->
 
 ## Как устроено
 
-- Один скилл `relate-figma-bridge`. Сам мост лежит в `skills/relate-figma-bridge/assets/bridge/`: `server.js`, `fig.js` и плагин для Figma. Установщик `skills/relate-figma-bridge/scripts/install.mjs` копирует его в папку моста и пишет туда `AGENTS.md`, ту же инструкцию для агентов без скиллов.
-- Сеть. Сервер слушает только `127.0.0.1:3055` и `::1:3055`, наружу не ходит. Манифест плагина разрешает только `localhost:3055`. Агент обращается к серверу с токеном из `.token`, новым при каждом запуске. Плагин сервер узнаёт по origin окна плагина Figma, запросы с сайтов получают 403. Во время работы ничего не скачивается и не отправляется в интернет; из сети приходит только сам репозиторий, когда ты запускаешь `npx`.
-- Что пишет на диск. Папку моста (`~/.relate/figma-bridge` или `RELATE_FIGMA_BRIDGE`) и экспорты в `shots/` внутри неё или в папку из `--out`. Команда `npx` ещё копирует скилл в `~/.claude/skills` и `~/.agents/skills` и пишет блок правила в `~/.claude/CLAUDE.md` и `~/.codex/AGENTS.md`, если не указан `--no-rule`. Сам установщик скилла трогает `AGENTS.md` и `CLAUDE.md` только с флагами `--project` и `--global`, и только между метками `relate-figma-bridge:start` и `end`.
-- Код агента выполняется внутри плагина в Figma с правами обычного плагина разработчика: читать и менять открытый файл, библиотеки команды, которые включены в этом файле.
-- Без хуков, MCP-серверов и `allowed-tools`.
+- Один скилл `relate-figma-bridge`. Сам мост лежит в `skills/relate-figma-bridge/assets/bridge/`: `server.js`, `relay_client.js`, `fig.js`, `mcp.mjs` и плагин для Figma (`plugin/` и `plugin-dev/`). Установщик `skills/relate-figma-bridge/scripts/install.mjs` копирует его в папку моста и пишет туда `AGENTS.md`, ту же инструкцию для агентов без скиллов.
+- Сеть. Сервер слушает только `127.0.0.1:3055` и `::1:3055` и ведёт отдельную очередь на каждый подключённый файл. Манифест плагина разрешает только `localhost:3055`; опрос `/next` и отправка `/result` идут прямо из `plugin/code.js` (main thread), поэтому плагин не троттлится при скрытом окне или в фоновой вкладке. Агент обращается к серверу с токеном из `.token`, новым при каждом запуске. Плагин сервер узнаёт по origin `null`, запросы с сайтов получают 403. Внешние запросы во время работы не идут, за единственным исключением: инструмент `figma_rest` в `mcp.mjs` делает `GET https://api.figma.com/v1/*` только если пользователь сам задал `FIGMA_ACCESS_TOKEN` или `FIGMA_PAT` в переменных окружения (иначе при работе ничего в интернет не отправляется, кроме скачивания репозитория при `npx`).
+- Что пишет на диск. Папку моста (`~/.relate/figma-bridge` или `RELATE_FIGMA_BRIDGE`), `.token` и `.pid` на время работы сервера, и экспорты в `shots/` внутри неё или в папку из `--out`. Команда `npx` ещё копирует скилл в `~/.claude/skills` и `~/.agents/skills` и пишет блок правила в `~/.claude/CLAUDE.md` и `~/.codex/AGENTS.md`, если не указан `--no-rule`. Сам установщик скилла трогает `AGENTS.md` и `CLAUDE.md` только с флагами `--project` и `--global`, и только между метками `relate-figma-bridge:start` и `end`.
+- Код агента выполняется внутри плагина в Figma с правами обычного плагина разработчика (`enablePrivatePluginApi: true` используется локально для чтения `figma.fileKey`): читать и менять открытый файл, библиотеки команды, которые включены в этом файле.
+- Без хуков и `allowed-tools`; опциональный локальный stdio MCP-сервер `mcp.mjs` пользователь подключает в конфиг агента сам.
 
 ## Если что-то не работает
 

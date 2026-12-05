@@ -38,4 +38,5 @@ console.error(`
   1. В настольной Figma, один раз: Plugins → Development → Import plugin from manifest…
      ${out.manifest || 'plugin/manifest.json в папке моста'}
   2. Открой новую сессию агента (Claude Code, Codex, Cursor), чтобы он увидел скилл relate-figma-bridge.
-Дальше просто пиши агенту про Figma. Плагин запускай в файле: Plugins → Development → relate→←figma.`);
+Дальше просто пиши агенту про Figma. Плагин запускай в файле: Plugins → Development → relate→←figma → «Открыть панель» или «Работать в фоне (без окна)».
+Опционально как stdio MCP-сервер (без логина в Figma): node ${out.mcp || 'mcp.mjs в папке моста'}.`);

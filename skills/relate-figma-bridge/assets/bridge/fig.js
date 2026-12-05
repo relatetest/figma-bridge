@@ -1,16 +1,16 @@
 'use strict';
-// Claude's side of the bridge.
+// Agent CLI for the relate→←figma bridge (auto-starts server.js if needed).
 //   node fig.js status
-//   node fig.js eval "return h.tree(figma.currentPage, 1)"
-//   node fig.js run script.js [--out dir] [--timeout ms] [--label "what this does"] [--asset logo=logo.png ...]
+//   node fig.js files
+//   node fig.js eval "return h.tree(figma.currentPage, 1)" [--target "Proto"]
+//   node fig.js run script.js [--target "Proto"] [--out dir] [--timeout ms] [--label "what this does"] [--asset logo=logo.png ...]
 // Code runs as the body of an async function with `figma` and `h` (helpers) in scope; `return` sends data back.
 // Any { __png } / { __file } in the result (h.png, h.export) is saved to --out and replaced by its path.
 // --asset files arrive as base64 strings in ASSETS.<name>, e.g. h.imageFill(ASSETS.logo).
 const fs = require('fs');
 const path = require('path');
-const http = require('http');
+const { DEFAULT_OUT_DIR, getStatus, runCode, saveExportedFiles } = require('./relay_client');
 
-const PORT = Number(process.env.FIGMA_BRIDGE_PORT || 3055);
 const args = process.argv.slice(2);
 const opt = (name, dflt) => {
   const i = args.indexOf(name);
@@ -19,9 +19,11 @@ const opt = (name, dflt) => {
   args.splice(i, 2);
   return v;
 };
-const outDir = opt('--out', path.join(__dirname, 'shots'));
+
+const outDir = opt('--out', DEFAULT_OUT_DIR);
 const timeout = opt('--timeout', '120000');
 const label = opt('--label', null);
+const target = opt('--target', null);
 const assets = {};
 for (let a = opt('--asset', null); a; a = opt('--asset', null)) {
   const eq = a.indexOf('=');
@@ -30,65 +32,25 @@ for (let a = opt('--asset', null); a; a = opt('--asset', null)) {
 }
 const [cmd, arg] = args;
 
-function token() {
-  try {
-    return fs.readFileSync(path.join(__dirname, PORT === 3055 ? '.token' : `.token-${PORT}`), 'utf8').trim();
-  } catch (e) {
-    throw new Error(`bridge server is not running: start it with \`node "${path.join(__dirname, 'server.js')}"\``);
-  }
-}
-
-function request(method, route, body) {
-  return new Promise((resolve, reject) => {
-    const req = http.request({
-      host: '127.0.0.1', port: PORT, method, path: route,
-      headers: { Authorization: `Bearer ${token()}`, 'Content-Type': 'text/plain; charset=utf-8' },
-    }, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8');
-        try { resolve(JSON.parse(text)); } catch (e) { reject(new Error(`bad response (${res.statusCode}): ${text.slice(0, 200)}`)); }
-      });
-    });
-    req.on('error', (e) => reject(new Error(`cannot reach bridge on :${PORT} (${e.code || e.message})`)));
-    if (body != null) req.write(body);
-    req.end();
-  });
-}
-
-let shot = 0;
-function savePngs(v, stamp) {
-  if (Array.isArray(v)) return v.map((x) => savePngs(x, stamp));
-  if (v && typeof v === 'object') {
-    const data = typeof v.__png === 'string' ? v.__png : v.__file;
-    if (typeof data === 'string') {
-      const ext = v.__png ? 'png' : String(v.ext || 'bin');
-      fs.mkdirSync(outDir, { recursive: true });
-      const safe = String(v.name || 'node').replace(/[^\w.-]+/g, '_').slice(0, 60);
-      const file = path.join(outDir, `${stamp}-${++shot}-${safe}.${ext}`);
-      fs.writeFileSync(file, Buffer.from(data, 'base64'));
-      return { [ext]: file, name: v.name };
-    }
-    const out = {};
-    for (const k of Object.keys(v)) out[k] = savePngs(v[k], stamp);
-    return out;
-  }
-  return v;
-}
-
 async function main() {
-  if (cmd === 'status') return console.log(JSON.stringify(await request('GET', '/status'), null, 2));
+  if (cmd === 'status') {
+    console.log(JSON.stringify(await getStatus(), null, 2));
+    return;
+  }
+  if (cmd === 'files') {
+    const st = await getStatus();
+    console.log(JSON.stringify(st.files || [], null, 2));
+    return;
+  }
   let code;
   if (cmd === 'eval') code = arg;
   else if (cmd === 'run') code = fs.readFileSync(arg, 'utf8');
-  else throw new Error('usage: node fig.js status | eval "<code>" | run <file.js> [--out dir] [--timeout ms] [--label text] [--asset name=path]');
-  // Kept on the script's first line so error line numbers stay the same.
-  if (Object.keys(assets).length) code = `const ASSETS = ${JSON.stringify(assets)}; ${code}`;
+  else throw new Error('usage: node fig.js status | files | eval "<code>" | run <file.js> [--target name|key|url|id] [--out dir] [--timeout ms] [--label text] [--asset name=path]');
+
   // The plugin window shows this label while the job runs.
   const shown = label || (cmd === 'run' ? path.basename(arg) : String(arg).replace(/\s+/g, ' ').slice(0, 60));
-  const res = await request('POST', `/run?timeout=${Number(timeout)}&label=${encodeURIComponent(shown)}`, code);
-  if (res.ok) res.value = savePngs(res.value, Date.now());
+  const res = await runCode(code, { timeout: Number(timeout), label: shown, target, assets });
+  if (res.ok) res.value = saveExportedFiles(res.value, outDir, Date.now()).value;
   console.log(JSON.stringify(res, null, 2));
   if (!res.ok) process.exitCode = 1;
 }

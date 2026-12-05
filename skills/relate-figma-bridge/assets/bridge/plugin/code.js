@@ -1,10 +1,29 @@
-// relate→←figma: runs JS sent from the local relay against the open file. The UI iframe does the networking.
+// relate→←figma v2: runs JS sent from the local relay against the open file.
+// Networking runs directly in code.js (main QuickJS thread) via fetch(), so it keeps polling
+// even when the plugin UI is hidden ("background" mode) or throttled by Chromium in background tabs.
 // The same file runs as "relate→←figma" (Design, FigJam, Slides) and as "relate→←figma · dev"
 // (../plugin-dev, synced by server.js). Dev Mode is read-only: setters throw, the window lives in the Inspect panel.
 const SIZE = { width: 300, full: 420, compact: 64 };
 const READ_ONLY = figma.editorType === 'dev';
 const READ_ONLY_HINT = 'Dev Mode is read-only: reads, exports, getCSSAsync and pluginData work; to edit, switch the file to Design mode (Shift+D) and run "relate→←figma" there.';
-figma.showUI(__html__, { width: SIZE.width, height: SIZE.full, title: READ_ONLY ? 'relate→←figma · dev' : 'relate→←figma' });
+const BASE = 'http://localhost:3055';
+const INSTANCE_ID = 'inst_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+
+const startHidden = !READ_ONLY && figma.command === 'background';
+let hidden = startHidden;
+let isCompact = false;
+
+figma.showUI(__html__, {
+  width: SIZE.width,
+  height: SIZE.full,
+  visible: !startHidden,
+  title: READ_ONLY ? 'relate→←figma · dev' : 'relate→←figma',
+});
+
+if (startHidden) {
+  figma.clientStorage.setAsync('uiMode', 'hidden').catch(() => {});
+  figma.notify('relate→←figma работает в фоне · Ctrl+Alt+P в новом файле', { timeout: 2500 });
+}
 
 function writable(what) {
   if (READ_ONLY) throw new Error(`${what} is not available in Dev Mode. ${READ_ONLY_HINT}`);
@@ -30,6 +49,49 @@ function serialize(v, depth = 0) {
 }
 
 const EXT = { PNG: 'png', JPG: 'jpg', SVG: 'svg', PDF: 'pdf' };
+
+function safeFileKey() {
+  try { return figma.fileKey || null; } catch (e) { return null; }
+}
+
+function currentUiMode() {
+  if (READ_ONLY) return 'full';
+  if (hidden) return 'hidden';
+  return isCompact ? 'compact' : 'full';
+}
+
+function applyUiMode(mode) {
+  if (READ_ONLY) return { mode: 'full', hidden: false };
+  if (mode === 'show') {
+    mode = isCompact ? 'compact' : 'full';
+  }
+  if (mode === 'hidden' || mode === 'hide') {
+    hidden = true;
+    figma.ui.hide();
+    figma.clientStorage.setAsync('uiMode', 'hidden').catch(() => {});
+    figma.notify('relate→←figma скрыт в фон · чтобы вернуть окно: Плагины → Открыть панель', { timeout: 2500 });
+  } else if (mode === 'compact') {
+    hidden = false;
+    isCompact = true;
+    figma.ui.show();
+    figma.ui.resize(SIZE.width, SIZE.compact);
+    figma.ui.postMessage({ type: 'compact', on: true });
+    figma.clientStorage.setAsync('compact', true).catch(() => {});
+    figma.clientStorage.setAsync('uiMode', 'compact').catch(() => {});
+  } else if (mode === 'full' || mode === 'open') {
+    hidden = false;
+    isCompact = false;
+    figma.ui.show();
+    figma.ui.resize(SIZE.width, SIZE.full);
+    figma.ui.postMessage({ type: 'compact', on: false });
+    figma.clientStorage.setAsync('compact', false).catch(() => {});
+    figma.clientStorage.setAsync('uiMode', 'full').catch(() => {});
+  } else {
+    throw new Error(`h.ui: unknown mode "${mode}" (use "show", "hide", "compact", or "full")`);
+  }
+  scheduleServerHello(true);
+  return { mode: currentUiMode(), hidden };
+}
 
 // ---------- the page map and the cursor ----------
 // The window draws the current page as a map and flies the agent's arrow to whatever a job works on.
@@ -179,6 +241,9 @@ const h = {
     }
     return [...seen];
   },
+  pages() {
+    return figma.root.children.map((p) => ({ id: p.id, name: p.name, current: p.id === figma.currentPage.id }));
+  },
   async page(name) {
     await figma.loadAllPagesAsync();
     const p = figma.root.children.find((x) => x.name === name);
@@ -212,6 +277,35 @@ const h = {
     }
     return out;
   },
+  async variables() {
+    const cols = await figma.variables.getLocalVariableCollectionsAsync();
+    const vars = await figma.variables.getLocalVariablesAsync();
+    return {
+      collections: cols.map((c) => ({ id: c.id, name: c.name, modes: c.modes, defaultModeId: c.defaultModeId, variableIds: c.variableIds })),
+      variables: vars.map((v) => ({
+        id: v.id,
+        name: v.name,
+        resolvedType: v.resolvedType,
+        variableCollectionId: v.variableCollectionId,
+        valuesByMode: serialize(v.valuesByMode),
+        description: v.description || '',
+      })),
+    };
+  },
+  async styles() {
+    const [paint, text, effect, grid] = await Promise.all([
+      figma.getLocalPaintStylesAsync(),
+      figma.getLocalTextStylesAsync(),
+      figma.getLocalEffectStylesAsync(),
+      figma.getLocalGridStylesAsync(),
+    ]);
+    return {
+      paint: paint.map((s) => ({ id: s.id, name: s.name, paints: serialize(s.paints) })),
+      text: text.map((s) => ({ id: s.id, name: s.name, fontName: s.fontName, fontSize: s.fontSize })),
+      effect: effect.map((s) => ({ id: s.id, name: s.name, effects: serialize(s.effects) })),
+      grid: grid.map((s) => ({ id: s.id, name: s.name, layoutGrids: serialize(s.layoutGrids) })),
+    };
+  },
   // Image paint from base64 (e.g. ASSETS.name from `fig.js --asset name=file.png`) or raw bytes.
   imageFill(data, scaleMode = 'FILL') {
     writable('h.imageFill');
@@ -226,60 +320,189 @@ const h = {
     writable('h.checkpoint');
     return figma.saveVersionHistoryAsync(title || 'Claude checkpoint');
   },
+  ui(mode) {
+    return applyUiMode(mode);
+  },
+  file() {
+    return serverInfo(context());
+  },
 };
 
 function context() {
   return {
+    instanceId: INSTANCE_ID,
     file: figma.root.name,
+    fileKey: safeFileKey(),
     page: figma.currentPage.name,
+    pages: figma.root.children.map((p) => p.name),
     selection: figma.currentPage.selection.length,
     editorType: figma.editorType,
     mode: figma.mode,
     readOnly: READ_ONLY,
+    hidden,
     user: figma.currentUser ? figma.currentUser.name : null,
     frames: pageMap(),
     selectionBox: selectionBox(),
   };
 }
 
+function serverInfo(ctx) {
+  const { frames, selectionBox: _sb, ...rest } = ctx;
+  return { ...rest, frames: frames ? frames.length : 0 };
+}
+
+// ---------- main-thread networking ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let netOnline = null;
+let helloTimer = null;
 let jobs = 0;
 
-figma.ui.onmessage = async (msg) => {
-  if (!msg) return;
-  if (msg.type === 'compact') {
-    if (READ_ONLY) return;
-    figma.ui.resize(SIZE.width, msg.on ? SIZE.compact : SIZE.full);
-    figma.clientStorage.setAsync('compact', !!msg.on).catch(() => {});
-    return;
-  }
-  if (msg.type !== 'job') return;
-  const started = Date.now();
-  figma.ui.postMessage({ type: 'start', id: msg.id, label: msg.label || null });
-  touchJob = msg.id; touchAt = 0; touchLast = null;
+async function postServer(body) {
+  // text/plain keeps the request simple.
+  const r = await fetch(`${BASE}/result?instance=${encodeURIComponent(INSTANCE_ID)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify({ instanceId: INSTANCE_ID, ...body }),
+  });
+  return r;
+}
+
+async function postServerWithRetry(body) {
   try {
-    const fn = new AsyncFunction('figma', 'h', msg.code);
-    const value = await fn(figmaForJob(), h);
-    figma.ui.postMessage({ type: 'result', id: msg.id, ok: true, value: serialize(value), ms: Date.now() - started });
+    await postServer(body);
   } catch (e) {
-    const failure = { type: 'result', id: msg.id, ok: false, error: String(e && e.message || e), stack: e && e.stack ? String(e.stack).slice(0, 2000) : null, ms: Date.now() - started };
-    if (READ_ONLY) failure.hint = READ_ONLY_HINT;
-    figma.ui.postMessage(failure);
+    await sleep(300);
+    await postServer(body);
+  }
+}
+
+function scheduleServerHello(active = true) {
+  if (!netOnline) return;
+  if (helloTimer) clearTimeout(helloTimer);
+  helloTimer = setTimeout(() => {
+    helloTimer = null;
+    postServer({ hello: serverInfo(context()), active }).catch(() => {});
+  }, 150);
+}
+
+const sendContext = (active = true) => {
+  const ctx = context();
+  figma.ui.postMessage({ type: 'hello', info: ctx });
+  scheduleServerHello(active);
+};
+
+async function executeJob(job) {
+  const started = Date.now();
+  figma.ui.postMessage({ type: 'start', id: job.id, label: job.label || null });
+  touchJob = job.id; touchAt = 0; touchLast = null;
+  let result;
+  try {
+    const fn = new AsyncFunction('figma', 'h', job.code);
+    const value = await fn(figmaForJob(), h);
+    result = { id: job.id, ok: true, value: serialize(value), ms: Date.now() - started };
+  } catch (e) {
+    const errMsg = String(e && e.message || e);
+    result = {
+      id: job.id,
+      ok: false,
+      error: errMsg,
+      stack: e && e.stack ? String(e.stack).slice(0, 2000) : null,
+      ms: Date.now() - started,
+    };
+    if (READ_ONLY) result.hint = READ_ONLY_HINT;
+    if (hidden && !READ_ONLY) {
+      figma.notify('relate→←figma: ошибка — ' + errMsg.slice(0, 80), { error: true, timeout: 4000 });
+    }
   }
   touchJob = null; touchPending = null;
   // A plugin that stays open would otherwise fold every job into one giant undo step.
   // Dev Mode changes nothing, so there is nothing to commit.
   if (!READ_ONLY) figma.commitUndo();
   jobs += 1;
+  figma.ui.postMessage({ type: 'result', ...result });
   figma.ui.postMessage({ type: 'count', jobs });
+  try {
+    await postServerWithRetry(result);
+  } catch (e) {
+    netOnline = false;
+    figma.ui.postMessage({ type: 'net', online: false });
+  }
+  // Refresh server context after edits (page/selection/frames may have changed).
+  if (netOnline) scheduleServerHello(false);
+}
+
+async function netLoop() {
+  let failures = 0;
+  for (;;) {
+    try {
+      const r = await fetch(`${BASE}/next?v=2&instance=${encodeURIComponent(INSTANCE_ID)}`);
+      failures = 0;
+      if (netOnline !== true) {
+        netOnline = true;
+        postServer({ hello: serverInfo(context()), active: true }).catch(() => {});
+      }
+      if (r.status === 200) {
+        const data = await r.json();
+        figma.ui.postMessage({
+          type: 'net',
+          online: true,
+          claudeMsAgo: data.claudeMsAgo ?? null,
+          queued: data.queued || 0,
+          clients: data.clients || 1,
+        });
+        if (data && data.job) {
+          await executeJob(data.job);
+        }
+      }
+    } catch (e) {
+      failures += 1;
+      if (netOnline !== false) {
+        netOnline = false;
+        figma.ui.postMessage({ type: 'net', online: false });
+      }
+      await sleep(failures > 3 ? 2000 : 1000);
+    }
+  }
+}
+
+figma.ui.onmessage = async (msg) => {
+  if (!msg) return;
+  if (msg.type === 'compact') {
+    applyUiMode(msg.on ? 'compact' : 'full');
+    return;
+  }
+  if (msg.type === 'hide') {
+    applyUiMode('hidden');
+    return;
+  }
+  if (msg.type === 'uiMode') {
+    applyUiMode(msg.mode);
+  }
 };
 
-const sendContext = () => figma.ui.postMessage({ type: 'hello', info: context() });
-figma.on('selectionchange', sendContext);
-figma.on('currentpagechange', sendContext);
-sendContext();
+figma.on('selectionchange', () => sendContext(true));
+figma.on('currentpagechange', () => sendContext(true));
+sendContext(true);
 
-figma.clientStorage.getAsync('compact').then((on) => {
-  if (!on || READ_ONLY) return;
-  figma.ui.resize(SIZE.width, SIZE.compact);
-  figma.ui.postMessage({ type: 'compact', on: true });
-}, () => {});
+if (!READ_ONLY) {
+  Promise.all([
+    figma.clientStorage.getAsync('uiMode').catch(() => null),
+    figma.clientStorage.getAsync('compact').catch(() => false),
+  ]).then(([savedMode, savedCompact]) => {
+    if (figma.command === 'background') return;
+    if (figma.command === 'open') {
+      if (savedCompact) applyUiMode('compact');
+      else applyUiMode('full');
+      return;
+    }
+    if (savedMode === 'hidden') {
+      applyUiMode('hidden');
+      return;
+    }
+    if (savedCompact || savedMode === 'compact') {
+      applyUiMode('compact');
+    }
+  }, () => {});
+}
+
+netLoop();

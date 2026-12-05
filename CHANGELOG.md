@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-05
+
+- **Фоновый режим без окна и без засыпания в вкладках:** опрос сервера перенесён из `ui.html` в основной поток `plugin/code.js`. Появились пункты меню `Открыть панель` и `Работать в фоне (без окна)`, кнопка скрытия в шапке окна и helper `h.ui('show' | 'hide' | 'compact' | 'full')`.
+- **Работа с несколькими файлами сразу:** каждый запущенный плагин регистрируется с `instanceId` и настоящим `figma.fileKey` (`enablePrivatePluginApi: true`), команды адресуются по `--target` / `target` (имя файла, подстрока, ключ, ссылка Figma или `instanceId`), добавлена команда `node fig.js files`.
+- **Локальный stdio MCP-сервер `mcp.mjs`:** 11 инструментов (`figma_status`, `figma_eval`, `figma_run_script`, `figma_tree`, `figma_find`, `figma_screenshot`, `figma_page`, `figma_inspect`, `figma_ui`, `figma_checkpoint`, `figma_rest`) без логина в Figma внутри агентов и без внешних зависимостей.
+- **Автозапуск релея:** `fig.js` и `mcp.mjs` через `relay_client.js` сами поднимают `server.js` в фоне, если порт 3055 свободен.
+- **Новые helpers в `h`:** `h.pages()`, `h.variables()`, `h.styles()`, `h.ui()`, `h.file()`.
+
 ## 0.2.1 — 2026-11-13
 
 - Команда установки теперь `npx -y --allow-git=root github:relatetest/figma-bridge`: npm 12 по умолчанию отказывается ставить пакеты с GitHub (`EALLOWGIT`), флаг разрешает это только для самого моста.

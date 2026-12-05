@@ -232,6 +232,7 @@ try {
     installed: installed || (opts.dryRun && !install.skipped),
     version: (() => { try { return readFileSync(path.join(HOME, 'VERSION'), 'utf8').trim(); } catch { return null; } })(),
     fig: path.join(HOME, 'fig.js'),
+    mcp: path.join(HOME, 'mcp.mjs'),
     server: path.join(HOME, 'server.js'),
     startServer: serverCommand(HOME),
     manifest: path.join(HOME, 'plugin', 'manifest.json'),
@@ -248,7 +249,7 @@ try {
     else if (install.changed.length) {
       say(`Мост установлен в ${HOME}.`);
       if (install.changed.includes('plugin/manifest.json')) say(`Один раз в Figma: Plugins → Development → Import plugin from manifest… → ${result.manifest}`);
-      if (install.changed.some((f) => f === 'server.js' || f === 'fig.js') && existsSync(path.join(HOME, '.token'))) {
+      if (install.changed.some((f) => ['server.js', 'fig.js', 'relay_client.js', 'mcp.mjs'].includes(f)) && existsSync(path.join(HOME, '.token'))) {
         say('Сервер моста обновился: если он сейчас запущен, перезапусти его.');
       }
       const firstInstall = install.changed.includes('plugin/manifest.json');

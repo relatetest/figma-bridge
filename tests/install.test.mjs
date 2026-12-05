@@ -31,8 +31,9 @@ test('installs the bridge into RELATE_FIGMA_BRIDGE and is idempotent', async (t)
   assert.equal(first.code, 0, first.stderr);
   const out = JSON.parse(first.stdout);
   assert.equal(out.home, home);
+  assert.equal(out.mcp, path.join(home, 'mcp.mjs'));
   assert.ok(out.changed.includes('plugin/manifest.json'));
-  for (const f of ['server.js', 'fig.js', 'install.mjs', 'AGENTS.md', 'package.json', 'plugin-dev/code.js', 'plugin-dev/ui.html', 'Start Bridge.command', 'Start Bridge.bat']) {
+  for (const f of ['server.js', 'relay_client.js', 'fig.js', 'mcp.mjs', 'install.mjs', 'AGENTS.md', 'package.json', 'plugin-dev/code.js', 'plugin-dev/ui.html', 'Start Bridge.command', 'Start Bridge.bat']) {
     assert.ok(existsSync(path.join(home, f)), `${f} is missing`);
   }
   const ui = readFileSync(path.join(home, 'plugin', 'ui.html'), 'utf8');
@@ -176,4 +177,182 @@ test('server and fig.js work with a fake plugin; foreign origins get 403', async
 
   assert.equal((await fetch(`${base}/next`, { headers: { Origin: 'https://example.com' } })).status, 403);
   assert.equal((await fetch(`${base}/status`)).status, 401);
+});
+
+const TINY_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+function startSimV2(port, { instanceId, file, fileKey }) {
+  let stop = false;
+  const ac = new AbortController();
+  const base = `http://127.0.0.1:${port}`;
+  const post = (body) => fetch(`${base}/result?instance=${encodeURIComponent(instanceId)}`, {
+    method: 'POST',
+    headers: { Origin: 'null', 'Content-Type': 'text/plain' },
+    body: JSON.stringify({ instanceId, ...body }),
+  });
+  const loop = (async () => {
+    await post({
+      hello: { instanceId, file, fileKey, page: 'Page 1', pages: ['Page 1'], selection: 0, editorType: 'figma', readOnly: false, hidden: true, frames: 2 },
+      active: true,
+    });
+    while (!stop) {
+      try {
+        const r = await fetch(`${base}/next?v=2&instance=${encodeURIComponent(instanceId)}`, {
+          headers: { Origin: 'null' },
+          signal: ac.signal,
+        });
+        if (stop) break;
+        if (r.status !== 200) continue;
+        const data = await r.json();
+        if (data && data.job) {
+          const value = data.job.code.includes('h.export')
+            ? { __file: TINY_PNG_B64, ext: 'png', name: `${file}-shot` }
+            : { file, fileKey, instanceId, code: data.job.code };
+          await post({ id: data.job.id, ok: true, value, ms: 3 });
+        }
+      } catch {
+        if (!stop) await new Promise((r) => setTimeout(r, 80));
+      }
+    }
+  })();
+  return {
+    stop: async () => { stop = true; ac.abort(); await loop.catch(() => {}); },
+  };
+}
+
+test('v2 multi-file routing, fig.js auto-start and files/target flags work offline', async (t) => {
+  const port = '3098';
+  const home = path.join(tmp('v2-route'), 'bridge');
+  await run(INSTALL, [], { RELATE_FIGMA_BRIDGE: home });
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const relay = req(path.join(home, 'relay_client.js'));
+
+  let simA, simB;
+  t.after(async () => {
+    if (simA) await simA.stop();
+    if (simB) await simB.stop();
+    await relay.shutdownRelay(Number(port)).catch(() => {});
+    await new Promise((r) => setTimeout(r, 150));
+    rmSync(path.dirname(home), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  // Auto-start via fig.js status (no manual server spawn needed).
+  const initSt = await run(path.join(home, 'fig.js'), ['status'], { FIGMA_BRIDGE_PORT: port });
+  assert.equal(initSt.code, 0, initSt.stderr);
+  const initJson = JSON.parse(initSt.stdout);
+  assert.equal(initJson.version, 2);
+  assert.equal(initJson.connected, false);
+
+  simA = startSimV2(port, { instanceId: 'inst_a', file: 'Alpha Deck', fileKey: 'KEY_A' });
+  simB = startSimV2(port, { instanceId: 'inst_b', file: 'Beta Board', fileKey: 'KEY_B' });
+
+  for (let i = 0; i < 30; i++) {
+    const st = await relay.getStatus({ port: Number(port), autoStart: false });
+    if (st.files.length === 2) break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  const filesRes = await run(path.join(home, 'fig.js'), ['files'], { FIGMA_BRIDGE_PORT: port });
+  assert.equal(filesRes.code, 0, filesRes.stderr);
+  assert.equal(JSON.parse(filesRes.stdout).length, 2);
+
+  const byKey = await run(path.join(home, 'fig.js'), ['eval', 'return 1', '--target', 'KEY_B'], { FIGMA_BRIDGE_PORT: port });
+  assert.equal(JSON.parse(byKey.stdout).value.file, 'Beta Board');
+
+  const byUrl = await run(path.join(home, 'fig.js'), ['eval', 'return 2', '--target', 'https://www.figma.com/design/KEY_A/Alpha'], { FIGMA_BRIDGE_PORT: port });
+  assert.equal(JSON.parse(byUrl.stdout).value.file, 'Alpha Deck');
+
+  const bySub = await run(path.join(home, 'fig.js'), ['eval', 'return 3', '--target', 'beta'], { FIGMA_BRIDGE_PORT: port });
+  assert.equal(JSON.parse(bySub.stdout).value.file, 'Beta Board');
+
+  const rAmb = await relay.runCode('return 4', { port: Number(port), target: 'a', nowait: true });
+  assert.equal(rAmb.ok, false);
+  assert.match(rAmb.error, /ambiguous target/);
+});
+
+test('mcp.mjs exposes 11 tools, routes to target file and exports inline PNG', async (t) => {
+  const port = '3097';
+  const home = path.join(tmp('v2-mcp'), 'bridge');
+  const shots = path.join(path.dirname(home), 'shots');
+  await run(INSTALL, [], { RELATE_FIGMA_BRIDGE: home });
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const relay = req(path.join(home, 'relay_client.js'));
+
+  let sim, child;
+  t.after(async () => {
+    try { child?.kill(); } catch {}
+    if (sim) await sim.stop();
+    await relay.shutdownRelay(Number(port)).catch(() => {});
+    await new Promise((r) => setTimeout(r, 150));
+    rmSync(path.dirname(home), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  await relay.ensureRelay(Number(port));
+  sim = startSimV2(port, { instanceId: 'inst_mcp', file: 'MCP Design', fileKey: 'KEY_MCP' });
+  for (let i = 0; i < 30; i++) {
+    const st = await relay.getStatus({ port: Number(port), autoStart: false });
+    if (st.files.length === 1) break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  child = spawn(process.execPath, [path.join(home, 'mcp.mjs')], {
+    cwd: home,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, FIGMA_BRIDGE_PORT: port, FIGMA_ACCESS_TOKEN: '', FIGMA_PAT: '' },
+  });
+
+  const pending = new Map();
+  let buf = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    buf += chunk;
+    for (;;) {
+      const nl = buf.indexOf('\n');
+      if (nl < 0) break;
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const res = pending.get(msg.id);
+        pending.delete(msg.id);
+        res(msg);
+      }
+    }
+  });
+
+  let nextId = 1;
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`timeout on ${method}`)); }, 10000);
+    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+
+  const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  assert.equal(init.result.serverInfo.name, 'figma-bridge');
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+  const list = await rpc('tools/list', {});
+  assert.equal(list.result.tools.length, 11);
+
+  const st = await rpc('tools/call', { name: 'figma_status', arguments: {} });
+  assert.equal(JSON.parse(st.result.content[0].text).files.length, 1);
+
+  const ev = await rpc('tools/call', { name: 'figma_eval', arguments: { code: 'return 7', label: 'Тест', target: 'KEY_MCP' } });
+  assert.equal(JSON.parse(ev.result.content[0].text).value.file, 'MCP Design');
+
+  const shot = await rpc('tools/call', { name: 'figma_screenshot', arguments: { target: 'MCP Design', out_dir: shots } });
+  assert.equal(shot.result.content.length, 2);
+  assert.equal(shot.result.content[1].type, 'image');
+  assert.ok(existsSync(JSON.parse(shot.result.content[0].text).value.png));
+
+  const rest = await rpc('tools/call', { name: 'figma_rest', arguments: { path: '/v1/me' } });
+  assert.equal(rest.result.isError, true);
+  assert.match(rest.result.content[0].text, /FIGMA_ACCESS_TOKEN/);
+
+  child.stdin.end();
+  await new Promise((r) => child.on('exit', r));
 });

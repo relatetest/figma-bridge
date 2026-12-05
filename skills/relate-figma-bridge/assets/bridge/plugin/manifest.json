@@ -6,7 +6,12 @@
   "ui": "ui.html",
   "editorType": ["figma", "figjam", "slides"],
   "documentAccess": "dynamic-page",
+  "enablePrivatePluginApi": true,
   "permissions": ["currentuser", "teamlibrary"],
+  "menu": [
+    { "name": "Открыть панель", "command": "open" },
+    { "name": "Работать в фоне (без окна)", "command": "background" }
+  ],
   "networkAccess": {
     "allowedDomains": ["none"],
     "devAllowedDomains": ["http://localhost:3055"]
